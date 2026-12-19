@@ -1,0 +1,177 @@
+#![dialect(Rust)]
+
+use std::os::linux;
+use std::time::Instant;
+
+mod app;
+mod http;
+mod net;
+mod page;
+mod pg;
+
+use net::{IN, OUT, Poll, Socket};
+use pg::{Config, Connection};
+
+const CLIENTS: usize = 256;
+const POOL: usize = 8;
+
+struct Pool {
+    config: Config,
+    idle: Vec<Connection>,
+    busy: usize,
+}
+
+impl Pool {
+    fn checkout(&mut self, query: &pg::Query) -> Result<Connection, ()> {
+        if self.busy >= POOL {
+            return Err(());
+        }
+        let mut conn = match self.idle.pop() {
+            Some(c) => c,
+            None => Connection::open(&self.config)?,
+        };
+        conn.start(query)?;
+        self.busy += 1;
+        Ok(conn)
+    }
+}
+
+enum State {
+    Reading(Vec<u8>),
+    Querying(Connection, &'static str),
+    Writing(Vec<u8>, usize),
+}
+
+struct Client {
+    socket: Socket,
+    state: State,
+    since: Instant,
+}
+
+impl Client {
+    fn watch(&self, poll: &mut Poll) {
+        match &self.state {
+            State::Reading(_) => poll.watch(&self.socket, IN),
+            State::Querying(db, _) => poll.watch(&db.socket, db.interest()),
+            State::Writing(_, _) => poll.watch(&self.socket, OUT),
+        }
+    }
+
+    fn reply(&mut self, bytes: Vec<u8>) {
+        self.state = State::Writing(bytes, 0);
+        self.since = Instant::now();
+    }
+
+    // false removes this client. Each transition to or from Querying owns one pool slot.
+    fn tick(&mut self, events: u8, pool: &mut Pool) -> bool {
+        if self.since.elapsed().as_secs() >= 5 {
+            if let State::Querying(_, _) = &self.state {
+                pool.busy -= 1;
+                self.reply(http::error("504 Gateway Timeout"));
+                return true;
+            }
+            return false;
+        }
+        if events == 0 {
+            return true;
+        }
+        match &mut self.state {
+            State::Reading(input) => {
+                if events & IN == 0 || self.socket.receive(input).is_err() {
+                    return false;
+                }
+                let action = match http::parse(input) {
+                    Ok(None) => return true,
+                    Err(status) => app::Action::Reply(http::error(status)),
+                    Ok(Some(req)) => app::route(req),
+                };
+                match action {
+                    app::Action::Reply(bytes) => self.reply(bytes),
+                    app::Action::Run(query, status) => match pool.checkout(&query) {
+                        Ok(db) => {
+                            self.state = State::Querying(db, status);
+                            self.since = Instant::now();
+                        }
+                        Err(()) => self.reply(http::error(http::UNAVAILABLE)),
+                    },
+                }
+            }
+            State::Querying(db, status) => {
+                let step = if events & net::FAILED != 0 { Err(()) } else { db.advance() };
+                let bytes = match step {
+                    Ok(None) => return true,
+                    Err(()) => http::error(http::UNAVAILABLE),
+                    Ok(Some(rows)) => {
+                        let bytes = app::result(status, rows);
+                        let old = std::mem::replace(&mut self.state, State::Writing(Vec::new(), 0));
+                        if let State::Querying(conn, _) = old {
+                            pool.idle.push(conn);
+                        }
+                        bytes
+                    }
+                };
+                pool.busy -= 1;
+                self.reply(bytes);
+            }
+            State::Writing(bytes, sent) => {
+                return events & OUT != 0 && matches!(self.socket.send(bytes, sent), Ok(false));
+            }
+        }
+        true
+    }
+}
+
+fn setting(name: &str, fallback: &str) -> String {
+    std::env::var(name).unwrap_or_else(|_| fallback.to_string())
+}
+
+// The AnTT bootstrap entry point also accepts ExitCode.
+fn main() -> std::process::ExitCode {
+    serve();
+    std::process::ExitCode::SUCCESS
+}
+
+fn serve() {
+    let port = setting("PORT", "8080").parse::<u16>().expect("invalid PORT");
+    let config = Config {
+        socket: setting("PGSOCKET", "/var/run/postgresql/.s.PGSQL.5432"),
+        user: setting("PGUSER", "rattle"),
+        database: setting("PGDATABASE", "rattle"),
+    };
+    let mut pool = Pool { config, idle: Vec::new(), busy: 0 };
+    let listener = Socket::listen(port).expect("cannot listen on loopback");
+    let mut clients: Vec<Client> = Vec::new();
+    println!("http://127.0.0.1:{port}");
+    loop {
+        let mut poll = Poll::new();
+        let accepting = clients.len() < CLIENTS;
+        if accepting {
+            poll.watch(&listener, IN);
+        }
+        for client in &clients {
+            client.watch(&mut poll);
+        }
+        if !poll.wait() {
+            continue;
+        }
+        // Descending order means swap_remove only moves clients already visited.
+        for i in (0..clients.len()).rev() {
+            if !clients[i].tick(poll.events(i + accepting as usize), &mut pool) {
+                clients.swap_remove(i);
+            }
+        }
+        if accepting && poll.events(0) & IN != 0 {
+            for _ in 0..16 {
+                if clients.len() == CLIENTS {
+                    break;
+                }
+                let Ok(socket) = listener.accept() else { break };
+                clients.push(Client {
+                    socket,
+                    state: State::Reading(Vec::new()),
+                    since: Instant::now(),
+                });
+            }
+        }
+    }
+}

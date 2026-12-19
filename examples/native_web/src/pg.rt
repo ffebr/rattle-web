@@ -1,0 +1,225 @@
+//! PostgreSQL v3, one unnamed statement and portal per cycle, text format.
+use crate::net::{IN, OUT, Socket};
+
+const MAX_REPLY: usize = 1024 * 1024;
+
+pub struct Config {
+    pub socket: String,
+    pub user: String,
+    pub database: String,
+}
+
+pub type Row = Vec<Option<String>>;
+
+pub struct Query {
+    pub sql: &'static str,
+    pub args: Vec<String>,
+}
+
+fn message(out: &mut Vec<u8>, tag: u8, body: &[u8]) {
+    if tag != 0 {
+        out.push(tag);
+    }
+    out.extend_from_slice(&((body.len() + 4) as u32).to_be_bytes());
+    out.extend_from_slice(body);
+}
+
+fn cstring(out: &mut Vec<u8>, value: &str) {
+    out.extend_from_slice(value.as_bytes());
+    out.push(0);
+}
+
+fn startup(config: &Config) -> Vec<u8> {
+    let mut body = vec![0, 3, 0, 0];
+    cstring(&mut body, "user");
+    cstring(&mut body, &config.user);
+    cstring(&mut body, "database");
+    cstring(&mut body, &config.database);
+    body.extend_from_slice(b"client_encoding\0UTF8\0application_name\0native_web\0options\0-c statement_timeout=4000\0\0");
+    let mut out = Vec::new();
+    message(&mut out, 0, &body);
+    out
+}
+
+fn encode(q: &Query) -> Result<Vec<u8>, ()> {
+    if q.args.len() > 65535 || q.sql.len() > 65535 || q.sql.as_bytes().contains(&0) {
+        return Err(());
+    }
+    let mut out = Vec::new();
+    let mut parse = vec![0];
+    cstring(&mut parse, q.sql);
+    parse.extend_from_slice(&[0, 0]);
+    message(&mut out, b'P', &parse);
+
+    let mut bind = vec![0, 0, 0, 0];
+    bind.extend_from_slice(&(q.args.len() as u16).to_be_bytes());
+    for arg in &q.args {
+        if arg.len() > 65535 || bind.len() > MAX_REPLY || arg.as_bytes().contains(&0) {
+            return Err(());
+        }
+        bind.extend_from_slice(&(arg.len() as u32).to_be_bytes());
+        bind.extend_from_slice(arg.as_bytes());
+    }
+    bind.extend_from_slice(&[0, 0]);
+    message(&mut out, b'B', &bind);
+    message(&mut out, b'D', b"P\0");
+    message(&mut out, b'E', &[0; 5]);
+    message(&mut out, b'S', &[]);
+    Ok(out)
+}
+
+fn number(bytes: &[u8]) -> usize {
+    u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize
+}
+
+fn decode_row(body: &[u8]) -> Result<Row, ()> {
+    if body.len() < 2 {
+        return Err(());
+    }
+    let count = u16::from_be_bytes([body[0], body[1]]);
+    let mut pos = 2;
+    let mut row = Vec::new();
+    for _ in 0..count {
+        if body.len() - pos < 4 {
+            return Err(());
+        }
+        let size = number(&body[pos..]);
+        pos += 4;
+        if size == 0xffff_ffff {
+            row.push(None);
+        } else {
+            if size > body.len() - pos {
+                return Err(());
+            }
+            let value = std::str::from_utf8(&body[pos..pos + size]).map_err(|_| ())?;
+            row.push(Some(value.to_string()));
+            pos += size;
+        }
+    }
+    if pos != body.len() {
+        return Err(());
+    }
+    Ok(row)
+}
+
+pub struct Connection {
+    pub socket: Socket,
+    authenticated: bool,
+    ready: bool,
+    input: Vec<u8>,
+    cursor: usize,
+    output: Vec<u8>,
+    sent: usize,
+    pending: Vec<u8>,
+    rows: Vec<Row>,
+    complete: bool,
+}
+
+impl Connection {
+    pub fn open(config: &Config) -> Result<Self, ()> {
+        Ok(Self {
+            socket: Socket::postgres(&config.socket)?,
+            authenticated: false,
+            ready: false,
+            input: Vec::new(),
+            cursor: 0,
+            output: startup(config),
+            sent: 0,
+            pending: Vec::new(),
+            rows: Vec::new(),
+            complete: false,
+        })
+    }
+
+    pub fn start(&mut self, q: &Query) -> Result<(), ()> {
+        let bytes = encode(q)?;
+        if self.ready {
+            self.send_query(bytes);
+        } else {
+            self.pending = bytes;
+        }
+        Ok(())
+    }
+
+    fn send_query(&mut self, bytes: Vec<u8>) {
+        self.output = bytes;
+        self.sent = 0;
+        self.complete = false;
+        self.input.clear();
+        self.cursor = 0;
+    }
+
+    pub fn interest(&self) -> u8 {
+        if self.sent < self.output.len() { OUT } else { IN }
+    }
+
+    // One bounded syscall per turn. Keep partial frames until the next readiness event.
+    // Err always discards the connection. Only ReadyForQuery(I) returns it to the pool.
+    pub fn advance(&mut self) -> Result<Option<Vec<Row>>, ()> {
+        if self.interest() == OUT {
+            self.socket.send(&self.output, &mut self.sent)?;
+            return Ok(None);
+        }
+        self.socket.receive(&mut self.input)?;
+        if self.input.len() > MAX_REPLY {
+            return Err(());
+        }
+        while self.input.len() - self.cursor >= 5 {
+            let at = self.cursor;
+            let size = number(&self.input[at + 1..]);
+            if !(4..=MAX_REPLY).contains(&size) {
+                return Err(());
+            }
+            let end = at + 1 + size;
+            if end > self.input.len() {
+                break;
+            }
+            self.cursor = end;
+            let body = &self.input[at + 5..end];
+            match self.input[at] {
+                b'R' if !self.ready && body == b"\0\0\0\0" => self.authenticated = true,
+                b'S' | b'K' | b'N' => {}
+                b'1' | b'2' | b'T' | b'n' if self.ready => {}
+                b'D' if self.ready && self.rows.len() < 4096 => self.rows.push(decode_row(body)?),
+                b'C' if self.ready => self.complete = true,
+                b'Z' if self.authenticated && body == b"I" && end == self.input.len() => {
+                    if !self.ready {
+                        self.ready = true;
+                        let next = std::mem::take(&mut self.pending);
+                        self.send_query(next);
+                        return Ok(None);
+                    }
+                    if self.complete {
+                        return Ok(Some(std::mem::take(&mut self.rows)));
+                    }
+                    return Err(());
+                }
+                _ => return Err(()), // ErrorResponse, password challenge, unsupported protocol
+            }
+        }
+        Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn null_empty_and_truncated() {
+        let row = decode_row(b"\0\x02\xff\xff\xff\xff\0\0\0\0").unwrap();
+        assert_eq!(row, vec![None, Some(String::new())]);
+        assert!(decode_row(b"\0\x01\0\0\0\x02x").is_err());
+        assert!(decode_row(b"\0\0x").is_err());
+    }
+
+    #[test]
+    fn parameters_are_not_sql() {
+        let q = Query { sql: "SELECT $1::text", args: vec!["x'--".to_string()] };
+        let wire = encode(&q).unwrap();
+        let bind = 1 + number(&wire[1..]);
+        assert_eq!(wire[bind], b'B');
+        assert!(!wire[..bind].windows(4).any(|s| s == b"x'--"));
+        assert!(wire[bind..].windows(4).any(|s| s == b"x'--"));
+    }
+}

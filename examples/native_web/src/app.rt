@@ -1,0 +1,61 @@
+use crate::http::{self, BAD, MISSING, Request};
+use crate::page::HTML;
+use crate::pg::{Query, Row};
+
+pub enum Action {
+    Reply(Vec<u8>),
+    Run(Query, &'static str),
+}
+
+fn run(sql: &'static str, args: Vec<String>, status: &'static str) -> Action {
+    Action::Run(Query { sql, args }, status)
+}
+
+pub fn route(req: Request<'_>) -> Action {
+    let ok = "200 OK";
+    if req.method != "GET" && !req.api {
+        return Action::Reply(http::error("403 Forbidden"));
+    }
+    match (req.method, req.path) {
+        ("GET", "/") => Action::Reply(http::reply(ok, "text/html", HTML)),
+        ("GET", "/health") => Action::Reply(http::json(ok, "{\"ok\":true}")),
+        ("GET", "/ready") => run("SELECT 'true'::json", vec![], ok),
+        ("GET", "/tasks") => run(
+            "SELECT coalesce(json_agg(t ORDER BY t.id DESC), '[]'::json)
+             FROM (SELECT id,title,done FROM tasks ORDER BY id DESC LIMIT 100) t",
+            vec![], ok),
+        ("POST", "/tasks") => {
+            let title = req.body.trim();
+            if title.is_empty() || title.len() > 512 {
+                return Action::Reply(http::error(BAD));
+            }
+            run("INSERT INTO tasks(title) VALUES($1) RETURNING row_to_json(tasks)",
+                vec![title.to_string()], "201 Created")
+        }
+        _ => {
+            let Some(id) = req.path.strip_prefix("/tasks/") else {
+                return Action::Reply(http::error(MISSING));
+            };
+            if !id.bytes().all(|b| b.is_ascii_digit()) || id.parse::<i32>().unwrap_or(0) <= 0 {
+                return Action::Reply(http::error(BAD));
+            }
+            let args = vec![id.to_string()];
+            match req.method {
+                "GET" => run("SELECT row_to_json(tasks) FROM tasks WHERE id=$1", args, ok),
+                "PATCH" => run("UPDATE tasks SET done=NOT done WHERE id=$1 RETURNING row_to_json(tasks)", args, ok),
+                "DELETE" => run("DELETE FROM tasks WHERE id=$1 RETURNING row_to_json(tasks)", args, ok),
+                _ => Action::Reply(http::error(MISSING)),
+            }
+        }
+    }
+}
+
+pub fn result(status: &str, rows: Vec<Row>) -> Vec<u8> {
+    if rows.is_empty() {
+        return http::error(MISSING);
+    }
+    match rows.first().and_then(|row| row.first()).and_then(|v| v.as_ref()) {
+        Some(value) => http::json(status, value),
+        None => http::error("502 Bad Gateway"),
+    }
+}

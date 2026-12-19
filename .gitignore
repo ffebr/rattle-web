@@ -1,0 +1,8 @@
+/rattle-sdk/
+/.upstream/
+/rattle-stages/
+/rattle-web-linux-x86_64/
+/examples/native_web/out/
+*.tar.gz
+SHA256SUMS
+__pycache__/

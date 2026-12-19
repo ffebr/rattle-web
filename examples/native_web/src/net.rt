@@ -1,0 +1,107 @@
+//! Small, level-triggered Linux reactor. Descriptors are owned for their entire registration.
+use crate::linux;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+const NONBLOCK: u32 = 0x80800; // SOCK_CLOEXEC | SOCK_NONBLOCK
+pub const IN: u8 = 1;
+pub const OUT: u8 = 4;
+pub const FAILED: u8 = 8 | 16 | 32;
+
+pub struct Socket(OwnedFd);
+
+fn own(n: isize) -> Result<Socket, ()> {
+    if n < 0 {
+        return Err(());
+    }
+    // Only successful socket/accept4 calls reach here. They return a fresh descriptor.
+    Ok(Socket(unsafe { OwnedFd::from_raw_fd(n as i32) }))
+}
+
+impl Socket {
+    fn fd(&self) -> u32 {
+        self.0.as_raw_fd() as u32
+    }
+
+    pub fn listen(port: u16) -> Result<Self, ()> {
+        let s = own(linux::socket(2, 1 | NONBLOCK, 0))?;
+        let [hi, lo] = port.to_be_bytes();
+        let addr = [2, 0, hi, lo, 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0];
+        if linux::setsockopt_reuseaddr(s.fd(), 1, 2, Some(&1u32.to_le_bytes()), 4) < 0
+            || linux::bind(s.fd(), Some(&addr), 16) < 0
+            || linux::listen(s.fd(), 128) < 0
+        {
+            return Err(());
+        }
+        Ok(s)
+    }
+
+    pub fn accept(&self) -> Result<Self, ()> {
+        own(linux::accept4_no_address(self.fd(), 0, 0, NONBLOCK))
+    }
+
+    pub fn postgres(path: &str) -> Result<Self, ()> {
+        if !path.starts_with('/') || path.len() > 107 || path.as_bytes().contains(&0) {
+            return Err(());
+        }
+        let s = own(linux::socket(1, 1 | NONBLOCK, 0))?;
+        let mut addr = vec![1, 0]; // sockaddr_un
+        addr.extend_from_slice(path.as_bytes());
+        addr.push(0);
+        // AF_UNIX connects immediately or returns EAGAIN for a full backlog.
+        if linux::connect(s.fd(), Some(&addr), addr.len() as u32) != 0 {
+            return Err(());
+        }
+        Ok(s)
+    }
+
+    pub fn receive(&self, buf: &mut Vec<u8>) -> Result<(), ()> {
+        let mut bytes = [0u8; 8192];
+        let n = linux::read(self.fd(), &mut bytes);
+        match n {
+            -4 | -11 => Ok(()), // EINTR, EAGAIN
+            _ if n > 0 => {
+                buf.extend_from_slice(&bytes[..n as usize]);
+                Ok(())
+            }
+            _ => Err(()),
+        }
+    }
+
+    pub fn send(&self, bytes: &[u8], offset: &mut usize) -> Result<bool, ()> {
+        let n = linux::sendto(self.fd(), &bytes[*offset..], 0x4000, None, 0); // MSG_NOSIGNAL
+        match n {
+            -4 | -11 => Ok(false),
+            _ if n > 0 => {
+                *offset += n as usize;
+                Ok(*offset == bytes.len())
+            }
+            _ => Err(()),
+        }
+    }
+}
+
+pub struct Poll {
+    bytes: Vec<u8>,
+}
+
+impl Poll {
+    pub fn new() -> Self {
+        Self { bytes: Vec::new() }
+    }
+
+    pub fn watch(&mut self, s: &Socket, interest: u8) {
+        self.bytes.extend_from_slice(&s.fd().to_le_bytes());
+        self.bytes.extend_from_slice(&[interest, 0, 0, 0]);
+    }
+
+    pub fn wait(&mut self) -> bool {
+        let count = (self.bytes.len() / 8) as u32;
+        let result = linux::poll(&mut self.bytes, count, 100);
+        assert!(result >= 0 || result == -4, "poll failed");
+        result >= 0
+    }
+
+    pub fn events(&self, slot: usize) -> u8 {
+        self.bytes[slot * 8 + 6]
+    }
+}

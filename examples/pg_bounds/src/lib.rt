@@ -1,0 +1,18 @@
+//! A PostgreSQL message has a one-byte tag followed by a four-byte length.
+//! The length counts itself but excludes the tag. Zero means no complete frame.
+#[total]
+pub fn frame_end(at: usize, size: usize, len: usize) -> usize
+    ensures valid { result ≢ 0 → (at + 5 ≤ result) × (result ≤ len) × (result ≡ at + 1 + size) }
+    ensures complete { 4 ≤ size → at + 1 + size ≤ len → result ≡ at + 1 + size }
+{
+    if size < 4 {
+        return 0;
+    }
+    if at >= len {
+        return 0;
+    }
+    if size >= len - at {
+        return 0;
+    }
+    at + 1 + size
+}

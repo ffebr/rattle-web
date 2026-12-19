@@ -1,0 +1,87 @@
+pub const HTML: &str = r###"<!doctype html>
+<html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Задачи · Rattle</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#f6f6f1;color:#202b27;font:16px/1.45 system-ui,sans-serif}
+main{width:min(690px,91%);margin:7vh auto}
+header,nav,form,li,footer{display:flex;align-items:center;gap:10px}
+header{font-weight:750;letter-spacing:-.03em}
+header svg{background:#193f36;border-radius:10px;padding:7px}
+small{margin-left:auto;font:12px monospace;letter-spacing:0;color:#44665e}
+h1{font-size:clamp(36px,8vw,60px);letter-spacing:-.06em;margin:40px 0 24px}
+button,input{font:inherit;color:inherit;border:0;border-radius:9px;padding:11px 15px}
+button{cursor:pointer;background:transparent}
+button:hover{background:#e2e8de}
+form{padding:7px;border:1px solid #d5dad1;border-radius:15px;background:white;box-shadow:0 3px 6px #203f3010}
+input{flex:1;min-width:0;background:transparent;padding:10px}
+form button{background:#c2f581;color:#143e32;font-weight:650}
+form button:hover{background:#aae460}
+nav{margin:30px 0 10px;gap:2px;flex-wrap:wrap}
+nav button{padding:7px 10px;font-size:14px}
+[aria-pressed=true],[aria-pressed=true]:hover{background:#193f36;color:white}
+ul{padding:0;margin:0}
+li{border-bottom:1px solid #d5dad1;padding:13px 0}
+li button:first-child{width:26px;height:26px;border:1px solid #9faea2;border-radius:50%;padding:0;flex-shrink:0}
+li.done button:first-child{border:0;background:#c2f581}
+li span{overflow-wrap:anywhere;white-space:pre-wrap}
+.done span{color:#79837d;text-decoration:line-through}
+li button:last-child{margin-left:auto;font-size:21px;padding:4px 11px;color:#79837d}
+li button:last-child:hover{color:#ae3d2c;background:#fae3df}
+footer{justify-content:space-between;color:#63716c;font-size:13px;margin:18px 0}
+#empty{text-align:center;border:1px dashed #c3cdc2;border-radius:14px;color:#63716c;padding:44px 10px}
+#err{color:#ae3d2c}
+</style>
+<main>
+<header><svg width="35" height="35" viewBox="0 0 24 24" fill="none" stroke="#c2f581" stroke-width="3"><path d="M2 5h20L2 12h20L2 19h20"/></svg>Rattle<small id="status">Подключение…</small></header>
+<h1>Мои задачи</h1>
+<form><input aria-label="Новая задача" placeholder="Что нужно сделать?" maxlength="128" required><button>Добавить</button></form>
+<p id="err" role="alert"></p>
+<nav><button aria-pressed="true">Все</button><button>Активные</button><button>Готовые</button></nav>
+<ul></ul><p id="empty" hidden></p>
+<footer><span id="count"></span><button id="refresh">Обновить ↻</button></footer>
+</main>
+<script>
+const $=s=>document.querySelector(s), tabs=[...document.querySelectorAll('nav button')];
+let items=[], filter=0, busy=false;
+function draw(){
+  tabs.forEach((b,i)=>b.setAttribute('aria-pressed',String(i===filter)));
+  const visible=items.filter(t=>!filter||t.done===(filter===2));
+  $('ul').replaceChildren();
+  for(const t of visible){
+    const row=document.createElement('li'), text=document.createElement('span');
+    text.textContent=t.title;
+    if(t.done)row.className='done';
+    function action(symbol,label,method){
+      const b=document.createElement('button');
+      b.textContent=symbol;b.setAttribute('aria-label',label);
+      b.onclick=()=>sync(method,'/'+t.id);
+      return b;
+    }
+    row.append(action(t.done?'✓':'',t.done?'Вернуть в работу':'Завершить','PATCH'),text,action('×','Удалить','DELETE'));
+    $('ul').append(row);
+  }
+  $('#empty').hidden=visible.length>0;
+  $('#empty').textContent=filter?'В этой группе пока нет задач':'Добавьте первую задачу выше';
+  $('#count').textContent='Готово '+items.filter(t=>t.done).length+' из '+items.length+(items.length===100?' последних':'');
+}
+async function sync(method,path='',body){
+  if(busy)return;
+  busy=true;$('#err').textContent='';
+  try{
+    if(method){
+      const r=await fetch('/tasks'+path,{method,body,headers:{'X-Rattle':'1'}});
+      if(!r.ok)throw Error(r.status);
+      if(method==='POST'){$('input').value='';filter=0;}
+    }
+    const r=await fetch('/tasks');
+    if(!r.ok)throw Error(r.status);
+    items=await r.json();draw();$('#status').textContent='● PostgreSQL';
+  }catch(e){$('#err').textContent='Не удалось обновить список ('+e.message+').';$('#status').textContent='Нет связи';}
+  finally{busy=false;}
+}
+$('form').onsubmit=e=>{e.preventDefault();const title=$('input').value.trim();if(title)sync('POST','',title)};
+tabs.forEach((b,i)=>b.onclick=()=>{filter=i;draw()});
+$('#refresh').onclick=()=>sync();
+sync();
+</script></html>"###;
